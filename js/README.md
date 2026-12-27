@@ -112,8 +112,8 @@ await writeFile("sprite.json", sprite.indexJson);
 Write `indexJson` directly when creating a sprite index. The `index` property
 contains the parsed object for applications that need to inspect or transform
 entries. Result objects, the index, and each index entry are frozen plain
-objects. The `Uint8Array` values are caller-owned and require no manual
-cleanup.
+objects, including their metadata arrays. The `Uint8Array` values are
+caller-owned and require no manual cleanup.
 
 ## API
 
@@ -126,6 +126,8 @@ type RenderedIcon = {
 	readonly id: string;
 	readonly width: number;
 	readonly height: number;
+	/** The pixel ratio used to rasterize this icon. */
+	readonly pixelRatio: number;
 	readonly pixels: Uint8Array;
 	/** true when pixels hold a signed distance field */
 	readonly sdf: boolean;
@@ -142,7 +144,8 @@ type RenderIconOptions = {
 Use the returned `width`, `height`, and `pixels` as MapLibre's
 `map.addImage` image data, and pass `sdf` through to its options
 (`map.addImage(id, icon, { pixelRatio, sdf: icon.sdf })`). A pixel ratio of
-`1` or `2` covers typical standard- and high-density previews.
+`1` or `2` covers typical standard- and high-density previews. The pixel ratio
+must be an integer from `1` to `255`; other values are rejected.
 
 ### `buildSpriteSheet(icons, pixelRatio, options?)`
 
@@ -173,6 +176,22 @@ type BuildOptions = {
 
 Each input item has an `id` used as its index key, an `svg` string, and an
 optional `sdf` flag. Duplicate IDs, empty icon arrays, invalid SVG, and zero-sized icons are errors.
+
+### `validateIcon(id, svg, options?)`
+
+Parses an SVG and checks that it has a non-zero size without rasterizing it.
+This is useful for fast build-time validation. Errors carry a `code` property
+such as `"invalid-svg"` or `"zero-size"`:
+
+```ts
+try {
+	await validateIcon("marker", svg);
+} catch (error) {
+	if ((error as { code?: string }).code === "invalid-svg") {
+		// skip the icon
+	}
+}
+```
 
 ## SDF icons
 

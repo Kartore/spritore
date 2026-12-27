@@ -64,11 +64,16 @@ mode prioritizes a smaller PNG for final assets.
   in logical pixels. Rendered icons and index entries carry it in image pixels
   (scaled by the pixel ratio and shifted by SDF padding), and invalid values
   are reported as `Error::InvalidMetadata`.
+- `validate_icon` parses an SVG and checks for a non-zero size without
+  rasterizing it, which is useful for fast build-time validation.
 - `build_sprite_sheet` combines rendered icons into a `SpriteSheet`.
 - `index_to_json` converts the returned index into ready-to-write MapLibre JSON.
+- `try_index_to_json` does the same but validates each entry's metadata and
+  returns `Error::InvalidMetadata` instead of panicking.
 
 Duplicate icon IDs, empty icon collections, invalid SVG, and zero-sized icons
-are reported through `Error`.
+are reported through `Error`. `build_sprite_sheet` also rejects icons whose
+pixel buffer length, metadata, or pixel ratio does not match the sheet.
 
 ## SVG limitations
 

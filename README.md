@@ -98,6 +98,10 @@ The rendering functions initialize the bundled WebAssembly module on their
 first call. `renderIcon` returns the dimensions and straight-alpha RGBA data
 expected by MapLibre's `map.addImage` API.
 
+`validateIcon` parses an SVG and checks for a non-zero size without rasterizing
+it, which is useful before rendering a large icon set. Errors carry a `code`
+property such as `"invalid-svg"`.
+
 ```ts
 import {
 	buildSpriteSheet,
@@ -174,6 +178,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 See the [`spritore` crate README](crates/spritore-cli/README.md) for Cargo
 features and the [`spritore-core` README](crates/spritore-core/README.md) for
 the lower-level API.
+
+`validate_icon` parses an SVG without rasterizing it, and `try_index_to_json`
+validates an index's metadata before serializing it. Each `RenderedIcon` records
+the `pixel_ratio` it was rendered at, and `build_sprite_sheet` rejects icons
+whose pixel buffer, metadata, or pixel ratio is inconsistent with the sheet.
 
 ## SDF icons
 
