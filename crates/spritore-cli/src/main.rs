@@ -8,13 +8,13 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use spritore::{
-	BuildOptions, Error, RenderOptions, build_sprite_sheet, index_to_json, render_icon,
-	render_icon_with_options,
+	BuildOptions, Error, RenderOptions, RenderedIcon, build_sprite_sheet, render_icon_with_options,
+	try_index_to_json, validate_icon,
 };
 
 const USAGE: &str = concat!(
 	"Usage: spritore build <svg-dir> -o <out-dir> ",
-	"[--name sprite] [--ratio 1,2] [--fast] [--skip-invalid]",
+	"[--name sprite] [--ratio 1,2] [--fast] [--sdf] [--skip-invalid]",
 );
 
 #[derive(Parser)]
@@ -138,41 +138,73 @@ fn build(arguments: BuildArgs) -> Result<(), CliFailure> {
 	validate_output_name(&arguments.name)?;
 	let ratios = parse_ratios(&arguments.ratio)?;
 	let sources = read_sources(&arguments.svg_dir)?;
-	let sources = validate_sources(sources, arguments.skip_invalid)?;
-	let mut outputs = Vec::with_capacity(ratios.len());
-
-	for ratio in ratios {
-		let rendered = sources
+	let sources = if arguments.skip_invalid {
+		validate_sources(sources)?
+	} else {
+		sources
+	};
+	let outputs = if ratios.len() <= 1 {
+		ratios
 			.iter()
-			.map(|source| {
-				render_icon_with_options(
-					&source.id,
-					&source.svg,
-					ratio,
-					RenderOptions {
-						sdf: arguments.sdf,
-						..RenderOptions::default()
-					},
-				)
-			})
-			.collect::<Result<Vec<_>, _>>()
-			.map_err(|error| CliFailure::runtime(error.to_string()))?;
-		let sheet = build_sprite_sheet(
-			&rendered,
-			ratio,
-			BuildOptions {
-				fast: arguments.fast,
-			},
-		)
-		.map_err(|error| CliFailure::runtime(error.to_string()))?;
-		outputs.push(BuiltSheet {
-			ratio,
-			index_json: index_to_json(&sheet.index),
-			png: sheet.png,
-		});
-	}
+			.map(|&ratio| build_sheet(ratio, &sources, arguments.sdf, arguments.fast))
+			.collect::<Result<Vec<_>, _>>()?
+	} else {
+		std::thread::scope(|scope| {
+			let handles: Vec<_> = ratios
+				.iter()
+				.map(|&ratio| {
+					let sources = &sources;
+					scope.spawn(move || build_sheet(ratio, sources, arguments.sdf, arguments.fast))
+				})
+				.collect();
+			handles
+				.into_iter()
+				.map(|handle| {
+					handle.join().unwrap_or_else(|_| {
+						Err(CliFailure::runtime("sprite build worker panicked"))
+					})
+				})
+				.collect::<Result<Vec<_>, _>>()
+		})?
+	};
 
 	write_outputs(&arguments.output_dir, &arguments.name, &outputs)
+}
+
+fn build_sheet(
+	ratio: u8,
+	sources: &[IconSource],
+	sdf: bool,
+	fast: bool,
+) -> Result<BuiltSheet, CliFailure> {
+	let rendered = sources
+		.iter()
+		.map(|source| render_source(source, ratio, sdf))
+		.collect::<Result<Vec<RenderedIcon>, _>>()?;
+	let sheet = build_sprite_sheet(&rendered, ratio, BuildOptions { fast })
+		.map_err(|error| CliFailure::runtime(error.to_string()))?;
+	let index_json =
+		try_index_to_json(&sheet.index).map_err(|error| CliFailure::runtime(error.to_string()))?;
+	Ok(BuiltSheet {
+		ratio,
+		index_json,
+		png: sheet.png,
+	})
+}
+
+fn render_source(source: &IconSource, ratio: u8, sdf: bool) -> Result<RenderedIcon, CliFailure> {
+	render_icon_with_options(
+		&source.id,
+		&source.svg,
+		ratio,
+		RenderOptions {
+			sdf,
+			..RenderOptions::default()
+		},
+	)
+	.map_err(|error| {
+		CliFailure::runtime(format!("failed to render `{}`: {error}", source.file_name,))
+	})
 }
 
 fn validate_output_name(name: &str) -> Result<(), CliFailure> {
@@ -284,15 +316,12 @@ fn sanitize_id(value: &str) -> String {
 		.collect()
 }
 
-fn validate_sources(
-	sources: Vec<IconSource>,
-	skip_invalid: bool,
-) -> Result<Vec<IconSource>, CliFailure> {
+fn validate_sources(sources: Vec<IconSource>) -> Result<Vec<IconSource>, CliFailure> {
 	let mut valid = Vec::with_capacity(sources.len());
 	for source in sources {
-		match render_icon(&source.id, &source.svg, 1) {
+		match validate_icon(&source.id, &source.svg) {
 			Ok(_) => valid.push(source),
-			Err(error) if skip_invalid && matches!(&error, Error::InvalidSvg { .. }) => {
+			Err(error) if matches!(&error, Error::InvalidSvg { .. }) => {
 				eprintln!("skipping `{}`: {error}", source.file_name);
 			}
 			Err(error) => {
@@ -316,20 +345,42 @@ fn write_outputs(directory: &Path, name: &str, outputs: &[BuiltSheet]) -> Result
 			directory.display(),
 		))
 	})?;
-	for output in outputs {
-		let suffix = if output.ratio == 1 {
-			String::new()
-		} else {
-			format!("@{}x", output.ratio)
-		};
-		let png_path = directory.join(format!("{name}{suffix}.png"));
-		fs::write(&png_path, &output.png).map_err(|error| {
-			CliFailure::runtime(format!("failed to write {}: {error}", png_path.display()))
-		})?;
-		let json_path = directory.join(format!("{name}{suffix}.json"));
-		fs::write(&json_path, output.index_json.as_bytes()).map_err(|error| {
-			CliFailure::runtime(format!("failed to write {}: {error}", json_path.display()))
-		})?;
+	let process_id = std::process::id();
+	let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(outputs.len() * 2);
+	let result = (|| -> Result<(), CliFailure> {
+		for output in outputs {
+			let suffix = if output.ratio == 1 {
+				String::new()
+			} else {
+				format!("@{}x", output.ratio)
+			};
+			let png_path = directory.join(format!("{name}{suffix}.png"));
+			let json_path = directory.join(format!("{name}{suffix}.json"));
+			let png_temp = directory.join(format!(".{name}{suffix}.png.{process_id}.tmp"));
+			let json_temp = directory.join(format!(".{name}{suffix}.json.{process_id}.tmp"));
+			staged.push((png_temp.clone(), png_path));
+			staged.push((json_temp.clone(), json_path));
+			fs::write(&png_temp, &output.png).map_err(|error| {
+				CliFailure::runtime(format!("failed to write {}: {error}", png_temp.display()))
+			})?;
+			fs::write(&json_temp, output.index_json.as_bytes()).map_err(|error| {
+				CliFailure::runtime(format!("failed to write {}: {error}", json_temp.display()))
+			})?;
+		}
+		for (temp, final_path) in &staged {
+			fs::rename(temp, final_path).map_err(|error| {
+				CliFailure::runtime(format!(
+					"failed to replace {}: {error}",
+					final_path.display()
+				))
+			})?;
+		}
+		Ok(())
+	})();
+	if result.is_err() {
+		for (temp, _) in &staged {
+			let _ = fs::remove_file(temp);
+		}
 	}
-	Ok(())
+	result
 }

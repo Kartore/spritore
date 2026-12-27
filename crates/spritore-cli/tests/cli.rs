@@ -179,6 +179,21 @@ fn missing_input_directory_is_a_usage_error() {
 }
 
 #[test]
+fn usage_error_lists_the_sdf_option() {
+	let temporary = TempDirectory::new("usage-sdf");
+	let missing = temporary.path().join("does-not-exist");
+	let output = temporary.path().join("output");
+	let result = run_cli(&[
+		"build",
+		missing.to_str().unwrap(),
+		"-o",
+		output.to_str().unwrap(),
+	]);
+	assert_eq!(result.status.code(), Some(1));
+	assert!(String::from_utf8_lossy(&result.stderr).contains("--sdf"));
+}
+
+#[test]
 fn sdf_flag_marks_every_icon_as_sdf() {
 	let output_directory = TempDirectory::new("sdf");
 	let fixtures = fixture_directory();
