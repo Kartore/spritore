@@ -92,6 +92,15 @@ impl ImageMetadata {
 
 	/// MapLibre の ImageManager と同じ規則で画像ピクセルの値を検証する。問題があればその説明
 	pub(crate) fn validate(&self, width: u32, height: u32) -> Result<(), String> {
+		self.validate_sizes(f64::from(width), f64::from(height))
+	}
+
+	/// 入力の論理ピクセルを SVG の論理サイズに対して検証する
+	pub(crate) fn validate_logical(&self, width: f64, height: f64) -> Result<(), String> {
+		self.validate_sizes(width, height)
+	}
+
+	fn validate_sizes(&self, width: f64, height: f64) -> Result<(), String> {
 		let all = self
 			.stretch_x
 			.iter()
@@ -101,10 +110,9 @@ impl ImageMetadata {
 		if all.clone().any(|value| !value.is_finite()) {
 			return Err("values must be finite numbers".to_owned());
 		}
-		validate_stretch("stretchX", &self.stretch_x, f64::from(width))?;
-		validate_stretch("stretchY", &self.stretch_y, f64::from(height))?;
+		validate_stretch("stretchX", &self.stretch_x, width)?;
+		validate_stretch("stretchY", &self.stretch_y, height)?;
 		if let Some([left, top, right, bottom]) = self.content {
-			let (width, height) = (f64::from(width), f64::from(height));
 			let inside = |value: f64, size: f64| (0.0..=size).contains(&value);
 			if !inside(left, width)
 				|| !inside(right, width)

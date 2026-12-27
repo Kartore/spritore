@@ -9,6 +9,7 @@ fn icon(id: &str, width: u32, height: u32, pixels: Vec<u8>) -> RenderedIcon {
 		id: id.to_owned(),
 		width,
 		height,
+		pixel_ratio: 1,
 		pixels,
 		sdf: false,
 		metadata: ImageMetadata::default(),

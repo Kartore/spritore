@@ -49,6 +49,32 @@ pub enum Error {
 		/// What is wrong with the metadata.
 		reason: String,
 	},
+	/// An icon or sprite sheet is too large to rasterize or encode.
+	#[error("image dimensions are too large")]
+	TooLarge,
+	/// A rendered pixel buffer does not match the declared dimensions.
+	#[error("icon `{id}` has {actual} pixel bytes, expected {expected}")]
+	InvalidPixels {
+		/// The caller-provided icon identifier.
+		id: String,
+		/// Number of bytes required for the declared width and height.
+		expected: usize,
+		/// Number of bytes actually present in `pixels`.
+		actual: usize,
+	},
+	/// An icon was rendered at a different pixel ratio than the sprite sheet.
+	#[error("icon `{id}` was rendered at pixel ratio {icon}, but the sheet uses {sheet}")]
+	PixelRatioMismatch {
+		/// The caller-provided icon identifier.
+		id: String,
+		/// Pixel ratio recorded on the icon.
+		icon: u8,
+		/// Pixel ratio requested for the sprite sheet.
+		sheet: u8,
+	},
+	/// A pixel ratio outside the supported range was requested.
+	#[error("pixel ratio {0} is outside the supported range 1..=255")]
+	InvalidPixelRatio(u8),
 }
 
 /// A rasterized icon with straight-alpha RGBA pixels.
@@ -59,6 +85,8 @@ pub struct RenderedIcon {
 	pub width: u32,
 	/// The pixel height after applying the requested pixel ratio.
 	pub height: u32,
+	/// The pixel ratio used when this icon was rasterized.
+	pub pixel_ratio: u8,
 	/// Straight (non-premultiplied) RGBA pixels in row-major order.
 	///
 	/// For SDF icons, RGB is zero and alpha holds the distance field.
@@ -87,6 +115,31 @@ pub struct RenderOptions {
 	pub metadata: ImageMetadata,
 }
 
+fn parse_svg(id: &str, svg: &str) -> Result<resvg::usvg::Tree, Error> {
+	let options = resvg::usvg::Options::default();
+	resvg::usvg::Tree::from_str(svg, &options).map_err(|error| Error::InvalidSvg {
+		id: id.to_owned(),
+		reason: error.to_string(),
+	})
+}
+
+/// Parses an SVG icon and checks that it has a non-zero size.
+///
+/// This validates an icon without rasterizing it, so build tools can reject
+/// invalid icons before spending time on rendering. It reports the same
+/// [`Error::InvalidSvg`] and [`Error::ZeroSize`] cases as [`render_icon`] at a
+/// pixel ratio of 1.
+pub fn validate_icon(id: &str, svg: &str) -> Result<(), Error> {
+	let tree = parse_svg(id, svg)?;
+	let size = tree.size();
+	let width = f64::from(size.width()).ceil() as u32;
+	let height = f64::from(size.height()).ceil() as u32;
+	if width == 0 || height == 0 {
+		return Err(Error::ZeroSize { id: id.to_owned() });
+	}
+	Ok(())
+}
+
 /// Rasterizes one SVG icon at the requested pixel ratio.
 ///
 /// This is also suitable for producing individual images for MapLibre's
@@ -105,21 +158,37 @@ pub fn render_icon_with_options(
 	pixel_ratio: u8,
 	render_options: RenderOptions,
 ) -> Result<RenderedIcon, Error> {
-	let options = resvg::usvg::Options::default();
-	let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|error| Error::InvalidSvg {
-		id: id.to_owned(),
-		reason: error.to_string(),
-	})?;
+	if pixel_ratio == 0 {
+		return Err(Error::InvalidPixelRatio(pixel_ratio));
+	}
+	let tree = parse_svg(id, svg)?;
 	let size = tree.size();
 	let ratio = f32::from(pixel_ratio);
-	let width = (size.width() * ratio).ceil() as u32;
-	let height = (size.height() * ratio).ceil() as u32;
+	let ratio_f64 = f64::from(pixel_ratio);
+	let width_f64 = (f64::from(size.width()) * ratio_f64).ceil();
+	let height_f64 = (f64::from(size.height()) * ratio_f64).ceil();
+	if !width_f64.is_finite()
+		|| !height_f64.is_finite()
+		|| width_f64 > f64::from(u32::MAX)
+		|| height_f64 > f64::from(u32::MAX)
+	{
+		return Err(Error::TooLarge);
+	}
+	let width = width_f64 as u32;
+	let height = height_f64 as u32;
 	if width == 0 || height == 0 {
 		return Err(Error::ZeroSize { id: id.to_owned() });
 	}
 
-	let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-		.ok_or_else(|| Error::ZeroSize { id: id.to_owned() })?;
+	render_options
+		.metadata
+		.validate_logical(f64::from(size.width()), f64::from(size.height()))
+		.map_err(|reason| Error::InvalidMetadata {
+			id: id.to_owned(),
+			reason,
+		})?;
+
+	let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or(Error::TooLarge)?;
 	resvg::render(
 		&tree,
 		resvg::tiny_skia::Transform::from_scale(ratio, ratio),
@@ -139,7 +208,8 @@ pub fn render_icon_with_options(
 	}
 
 	let (width, height, pixels, offset) = if render_options.sdf {
-		let (width, height, pixels) = sdf::alpha_to_sdf(width, height, &pixels, pixel_ratio);
+		let (width, height, pixels) =
+			sdf::alpha_to_sdf(width, height, &pixels, pixel_ratio).ok_or(Error::TooLarge)?;
 		(width, height, pixels, f64::from(sdf::SDF_BUFFER))
 	} else {
 		(width, height, pixels, 0.0)
@@ -156,6 +226,7 @@ pub fn render_icon_with_options(
 		id: id.to_owned(),
 		width,
 		height,
+		pixel_ratio,
 		pixels,
 		sdf: render_options.sdf,
 		metadata,
@@ -201,20 +272,54 @@ struct Deduplicated<'a> {
 	representative_for_icon: Vec<usize>,
 }
 
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+	let width = usize::try_from(width).ok()?;
+	let height = usize::try_from(height).ok()?;
+	width.checked_mul(height)?.checked_mul(4)
+}
+
+fn icon_hash(icon: &RenderedIcon) -> u64 {
+	const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+	const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+	fn update(mut hash: u64, bytes: &[u8]) -> u64 {
+		for &byte in bytes {
+			hash ^= u64::from(byte);
+			hash = hash.wrapping_mul(FNV_PRIME);
+		}
+		hash
+	}
+
+	let hash = update(FNV_OFFSET, &icon.width.to_le_bytes());
+	let hash = update(hash, &icon.height.to_le_bytes());
+	let hash = update(hash, &[u8::from(icon.sdf)]);
+	update(hash, &icon.pixels)
+}
+
 fn deduplicate<'a>(icons: &[&'a RenderedIcon]) -> Deduplicated<'a> {
 	let mut representatives: Vec<&RenderedIcon> = Vec::new();
 	let mut representative_for_icon = Vec::with_capacity(icons.len());
+	let mut buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
 
 	for icon in icons {
-		let representative = representatives.iter().position(|candidate| {
-			candidate.width == icon.width
+		let bucket = buckets.entry(icon_hash(icon)).or_default();
+		let mut representative = None;
+		for &candidate_index in bucket.iter() {
+			let candidate = representatives[candidate_index];
+			if candidate.width == icon.width
 				&& candidate.height == icon.height
 				&& candidate.sdf == icon.sdf
 				&& candidate.pixels == icon.pixels
-		});
+			{
+				representative = Some(candidate_index);
+				break;
+			}
+		}
 		let representative = representative.unwrap_or_else(|| {
+			let index = representatives.len();
 			representatives.push(icon);
-			representatives.len() - 1
+			bucket.push(index);
+			index
 		});
 		representative_for_icon.push(representative);
 	}
@@ -227,8 +332,9 @@ fn deduplicate<'a>(icons: &[&'a RenderedIcon]) -> Deduplicated<'a> {
 
 /// Builds a MapLibre PNG sprite sheet from rasterized icons.
 ///
-/// Returns an error when the slice is empty, identifiers are duplicated, or an
-/// icon has a zero width or height.
+/// Returns an error when the slice is empty, identifiers are duplicated, an
+/// icon has a zero width or height, or an icon's pixel buffer, metadata, or
+/// pixel ratio is inconsistent with the sheet.
 pub fn build_sprite_sheet(
 	icons: &[RenderedIcon],
 	pixel_ratio: u8,
@@ -236,6 +342,9 @@ pub fn build_sprite_sheet(
 ) -> Result<SpriteSheet, Error> {
 	if icons.is_empty() {
 		return Err(Error::Empty);
+	}
+	if pixel_ratio == 0 {
+		return Err(Error::InvalidPixelRatio(pixel_ratio));
 	}
 
 	let mut ordered: Vec<&RenderedIcon> = icons.iter().collect();
@@ -251,6 +360,27 @@ pub fn build_sprite_sheet(
 				id: icon.id.clone(),
 			});
 		}
+		if icon.pixel_ratio != pixel_ratio {
+			return Err(Error::PixelRatioMismatch {
+				id: icon.id.clone(),
+				icon: icon.pixel_ratio,
+				sheet: pixel_ratio,
+			});
+		}
+		let expected = rgba_len(icon.width, icon.height).ok_or(Error::TooLarge)?;
+		if icon.pixels.len() != expected {
+			return Err(Error::InvalidPixels {
+				id: icon.id.clone(),
+				expected,
+				actual: icon.pixels.len(),
+			});
+		}
+		icon.metadata
+			.validate(icon.width, icon.height)
+			.map_err(|reason| Error::InvalidMetadata {
+				id: icon.id.clone(),
+				reason,
+			})?;
 	}
 
 	let deduplicated = deduplicate(&ordered);
@@ -265,8 +395,9 @@ pub fn build_sprite_sheet(
 			height: u64::from(icon.height) + 2,
 		})
 		.collect();
-	let layout = potpack::pack(rectangles);
-	let mut rgba = vec![0; layout.width as usize * layout.height as usize * 4];
+	let layout = potpack::pack(rectangles).ok_or(Error::TooLarge)?;
+	let rgba_len = rgba_len(layout.width, layout.height).ok_or(Error::TooLarge)?;
+	let mut rgba = vec![0; rgba_len];
 
 	for (representative, &(packed_x, packed_y)) in
 		deduplicated.representatives.iter().zip(&layout.positions)
@@ -300,8 +431,26 @@ pub fn build_sprite_sheet(
 		);
 	}
 
-	let png = png::encode(layout.width, layout.height, &rgba, options.fast);
+	let png =
+		png::encode(layout.width, layout.height, &rgba, options.fast).ok_or(Error::TooLarge)?;
 	Ok(SpriteSheet { png, index })
+}
+
+/// Serializes a MapLibre sprite index as pretty JSON after validating every entry.
+///
+/// Returns [`Error::InvalidMetadata`] when an entry's metadata contains
+/// non-finite or out-of-range values.
+pub fn try_index_to_json(index: &BTreeMap<String, SpriteIndexEntry>) -> Result<String, Error> {
+	for (id, entry) in index {
+		entry
+			.metadata
+			.validate(entry.width, entry.height)
+			.map_err(|reason| Error::InvalidMetadata {
+				id: id.clone(),
+				reason,
+			})?;
+	}
+	Ok(serialize_index(index))
 }
 
 /// Serializes a MapLibre sprite index as pretty JSON.
@@ -310,7 +459,16 @@ pub fn build_sprite_sheet(
 /// `width`, `height`, and `pixelRatio`, and a trailing newline. SDF entries
 /// also get `"sdf": true` after `pixelRatio`, followed by any `stretchX`,
 /// `stretchY`, `content`, `textFitWidth`, and `textFitHeight` metadata.
+///
+/// # Panics
+///
+/// Panics when an entry contains invalid metadata. Use [`try_index_to_json`]
+/// when entries were not produced by [`build_sprite_sheet`].
 pub fn index_to_json(index: &BTreeMap<String, SpriteIndexEntry>) -> String {
+	try_index_to_json(index).expect("sprite index metadata must be valid; use try_index_to_json")
+}
+
+fn serialize_index(index: &BTreeMap<String, SpriteIndexEntry>) -> String {
 	if index.is_empty() {
 		return "{}\n".to_owned();
 	}
@@ -379,6 +537,7 @@ mod tests {
 			id: id.to_owned(),
 			width,
 			height,
+			pixel_ratio: 1,
 			pixels,
 			sdf: false,
 			metadata: ImageMetadata::default(),
@@ -528,7 +687,88 @@ mod tests {
 				r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
 				0,
 			),
-			Err(Error::ZeroSize { id }) if id == "zero-ratio"
+			Err(Error::InvalidPixelRatio(0))
+		));
+	}
+
+	#[test]
+	fn rejects_inconsistent_rendered_icons() {
+		let short_pixels = vec![icon("short", 1, 1, vec![0; 3])];
+		assert!(matches!(
+			build_sprite_sheet(&short_pixels, 1, BuildOptions::default()),
+			Err(Error::InvalidPixels { id, expected: 4, actual: 3 }) if id == "short"
+		));
+
+		let mut bad_metadata = icon("bad-metadata", 2, 2, vec![0; 16]);
+		bad_metadata.metadata.stretch_x = vec![[0.0, 3.0]];
+		assert!(matches!(
+			build_sprite_sheet(&[bad_metadata], 1, BuildOptions::default()),
+			Err(Error::InvalidMetadata { id, .. }) if id == "bad-metadata"
+		));
+
+		let wrong_ratio = vec![icon("wrong-ratio", 1, 1, vec![0; 4])];
+		assert!(matches!(
+			build_sprite_sheet(&wrong_ratio, 2, BuildOptions::default()),
+			Err(Error::PixelRatioMismatch { id, icon: 1, sheet: 2 }) if id == "wrong-ratio"
+		));
+		assert!(matches!(
+			build_sprite_sheet(&wrong_ratio, 0, BuildOptions::default()),
+			Err(Error::InvalidPixelRatio(0))
+		));
+	}
+
+	#[test]
+	fn sdf_metadata_is_validated_against_the_svg_size() {
+		let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#;
+		let result = render_icon_with_options(
+			"box",
+			svg,
+			1,
+			RenderOptions {
+				sdf: true,
+				metadata: ImageMetadata {
+					stretch_x: vec![[0.0, 12.0]],
+					..ImageMetadata::default()
+				},
+			},
+		);
+		assert!(matches!(result, Err(Error::InvalidMetadata { id, .. }) if id == "box"));
+	}
+
+	#[test]
+	fn validate_icon_does_not_rasterize() {
+		let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#;
+		assert!(validate_icon("ok", svg).is_ok());
+		assert!(matches!(
+			validate_icon("bad", "not svg"),
+			Err(Error::InvalidSvg { id, .. }) if id == "bad"
+		));
+		assert!(matches!(
+			validate_icon("zero", r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0"/>"#),
+			Err(Error::InvalidSvg { id, .. }) if id == "zero"
+		));
+	}
+
+	#[test]
+	fn try_index_to_json_rejects_invalid_metadata() {
+		let index = BTreeMap::from([(
+			"bad".to_owned(),
+			SpriteIndexEntry {
+				x: 0,
+				y: 0,
+				width: 2,
+				height: 2,
+				pixel_ratio: 1,
+				sdf: false,
+				metadata: ImageMetadata {
+					stretch_x: vec![[0.0, f64::NAN]],
+					..ImageMetadata::default()
+				},
+			},
+		)]);
+		assert!(matches!(
+			try_index_to_json(&index),
+			Err(Error::InvalidMetadata { id, .. }) if id == "bad"
 		));
 	}
 

@@ -20,20 +20,23 @@ pub(crate) fn alpha_to_sdf(
 	height: u32,
 	rgba: &[u8],
 	pixel_ratio: u8,
-) -> (u32, u32, Vec<u8>) {
+) -> Option<(u32, u32, Vec<u8>)> {
 	let ratio = u32::from(pixel_ratio);
-	let buffer = SDF_BUFFER * ratio;
-	let radius = f64::from(SDF_RADIUS * ratio);
-	let out_width = width + 2 * buffer;
-	let out_height = height + 2 * buffer;
-	let size = out_width as usize * out_height as usize;
+	let buffer = usize::try_from(SDF_BUFFER.checked_mul(ratio)?).ok()?;
+	let radius = f64::from(SDF_RADIUS.checked_mul(ratio)?);
+	let width_usize = usize::try_from(width).ok()?;
+	let height_usize = usize::try_from(height).ok()?;
+	let out_width = width_usize.checked_add(buffer.checked_mul(2)?)?;
+	let out_height = height_usize.checked_add(buffer.checked_mul(2)?)?;
+	let size = out_width.checked_mul(out_height)?;
+	let pixel_len = size.checked_mul(4)?;
 
 	let mut outer = vec![INF; size];
 	let mut inner = vec![0.0; size];
-	for y in 0..height {
-		for x in 0..width {
-			let alpha = rgba[((y * width + x) * 4 + 3) as usize];
-			let index = ((y + buffer) * out_width + x + buffer) as usize;
+	for y in 0..height_usize {
+		for x in 0..width_usize {
+			let alpha = rgba[(y * width_usize + x) * 4 + 3];
+			let index = (y + buffer) * out_width + x + buffer;
 			if alpha == 255 {
 				outer[index] = 0.0;
 				inner[index] = INF;
@@ -53,27 +56,21 @@ pub(crate) fn alpha_to_sdf(
 		}
 	}
 
-	let mut work = Work::new(out_width.max(out_height) as usize);
-	edt(
-		&mut outer,
-		out_width as usize,
-		out_height as usize,
-		&mut work,
-	);
-	edt(
-		&mut inner,
-		out_width as usize,
-		out_height as usize,
-		&mut work,
-	);
+	let mut work = Work::new(out_width.max(out_height));
+	edt(&mut outer, out_width, out_height, &mut work);
+	edt(&mut inner, out_width, out_height, &mut work);
 
-	let mut pixels = vec![0; size * 4];
+	let mut pixels = vec![0; pixel_len];
 	for index in 0..size {
 		let distance = outer[index].sqrt() - inner[index].sqrt();
 		let value = (255.0 - 255.0 * (distance / radius + SDF_CUTOFF)).round();
 		pixels[index * 4 + 3] = value.clamp(0.0, 255.0) as u8;
 	}
-	(out_width, out_height, pixels)
+	Some((
+		u32::try_from(out_width).ok()?,
+		u32::try_from(out_height).ok()?,
+		pixels,
+	))
 }
 
 struct Work {
@@ -167,7 +164,7 @@ mod tests {
 
 	#[test]
 	fn opaque_square_matches_hand_computed_values() {
-		let (width, height, pixels) = alpha_to_sdf(10, 10, &square(10, 10), 1);
+		let (width, height, pixels) = alpha_to_sdf(10, 10, &square(10, 10), 1).unwrap();
 		assert_eq!((width, height), (16, 16));
 		// 中心は内側に深いので 255 で頭打ち
 		assert_eq!(alpha(&pixels, width, 7, 7), 255);
@@ -183,7 +180,7 @@ mod tests {
 
 	#[test]
 	fn output_is_symmetric() {
-		let (width, height, pixels) = alpha_to_sdf(10, 10, &square(10, 6), 1);
+		let (width, height, pixels) = alpha_to_sdf(10, 10, &square(10, 6), 1).unwrap();
 		for y in 0..height {
 			for x in 0..width {
 				let value = alpha(&pixels, width, x, y);
@@ -196,7 +193,7 @@ mod tests {
 
 	#[test]
 	fn padding_and_radius_scale_with_pixel_ratio() {
-		let (width, height, pixels) = alpha_to_sdf(20, 20, &square(20, 20), 2);
+		let (width, height, pixels) = alpha_to_sdf(20, 20, &square(20, 20), 2).unwrap();
 		assert_eq!((width, height), (32, 32));
 		// 余白は 6px なので正方形は x = 6.. 。半径も 16 なので、距離 2 (= 論理 1px) で 1x の距離 1 と同じ値になる
 		assert_eq!(alpha(&pixels, width, 7, 15), 223);
@@ -208,7 +205,7 @@ mod tests {
 
 	#[test]
 	fn fully_transparent_input_becomes_zero() {
-		let (width, height, pixels) = alpha_to_sdf(4, 3, &[0; 4 * 3 * 4], 1);
+		let (width, height, pixels) = alpha_to_sdf(4, 3, &[0; 4 * 3 * 4], 1).unwrap();
 		assert_eq!((width, height), (10, 9));
 		assert!(pixels.iter().all(|&value| value == 0));
 	}
