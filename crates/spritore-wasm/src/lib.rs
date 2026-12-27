@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use js_sys::{Array, JSON, Object, Reflect, Uint8Array};
+use js_sys::{Array, Error as JsErrorObject, JSON, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use spritore_core::{BuildOptions, ImageMetadata, RenderOptions, RenderedIcon, TextFit};
 use wasm_bindgen::prelude::*;
@@ -25,14 +25,17 @@ struct MetadataInput {
 }
 
 impl MetadataInput {
-	fn into_metadata(self) -> Result<ImageMetadata, JsError> {
+	fn into_metadata(self) -> Result<ImageMetadata, JsValue> {
 		let text_fit = |value: Option<String>, name: &str| {
 			value
 				.map(|value| {
 					TextFit::parse(&value).ok_or_else(|| {
-						JsError::new(&format!(
-							"invalid {name} `{value}`: expected stretchOrShrink, stretchOnly, or proportional"
-						))
+						error_with_code(
+							format!(
+								"invalid {name} `{value}`: expected stretchOrShrink, stretchOnly, or proportional"
+							),
+							"invalid-options",
+						)
 					})
 				})
 				.transpose()
@@ -74,8 +77,8 @@ struct RenderOptionsInput {
 /// Rasterizes one SVG icon and returns its dimensions and straight-alpha RGBA
 /// pixels.
 ///
-/// The returned object has `id`, `width`, `height`, `pixels`, and `sdf`
-/// properties and can be used as MapLibre `map.addImage` image data. Pass
+/// The returned object has `id`, `width`, `height`, `pixelRatio`, `pixels`, and
+/// `sdf` properties and can be used as MapLibre `map.addImage` image data. Pass
 /// `{ sdf: true }` as `options` to render a signed distance field. `stretchX`,
 /// `stretchY`, `content`, `textFitWidth`, and `textFitHeight` options are given
 /// in logical pixels and returned in image pixels, ready for `map.addImage`.
@@ -85,7 +88,7 @@ pub fn render_icon(
 	svg: &str,
 	pixel_ratio: u8,
 	options: Option<JsValue>,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, JsValue> {
 	let options: RenderOptionsInput = deserialize_options(options, "render")?;
 	let icon = spritore_core::render_icon_with_options(
 		id,
@@ -100,21 +103,30 @@ pub fn render_icon(
 	rendered_icon_to_js(&icon)
 }
 
+/// Parses an SVG icon and checks that it has a non-zero size without
+/// rasterizing it.
+///
+/// Errors carry the same `code` values as [`render_icon`], such as
+/// `"invalid-svg"` and `"zero-size"`.
+#[wasm_bindgen(js_name = validateIcon)]
+pub fn validate_icon(id: &str, svg: &str) -> Result<(), JsValue> {
+	spritore_core::validate_icon(id, svg).map_err(core_error)
+}
+
 /// Builds a PNG sprite sheet and MapLibre index from SVG icon sources.
 ///
 /// `icons` is an array of objects with `id`, `svg`, and optional `sdf`
-/// properties. The returned
-/// object contains `png`, `index`, and ready-to-write `indexJson` properties.
-/// Set the `fast` build option when generation speed matters more than PNG file
-/// size.
+/// properties. The returned object contains `png`, `index`, and ready-to-write
+/// `indexJson` properties. Set the `fast` build option when generation speed
+/// matters more than PNG file size.
 #[wasm_bindgen(js_name = buildSpriteSheet)]
 pub fn build_sprite_sheet(
 	icons: JsValue,
 	pixel_ratio: u8,
 	options: Option<JsValue>,
-) -> Result<JsValue, JsError> {
+) -> Result<JsValue, JsValue> {
 	let sources: Vec<IconSource> = serde_wasm_bindgen::from_value(icons)
-		.map_err(|error| JsError::new(&format!("invalid icons: {error}")))?;
+		.map_err(|error| error_with_code(format!("invalid icons: {error}"), "invalid-icons"))?;
 	let options: BuildOptionsInput = deserialize_options(options, "build")?;
 	let rendered = sources
 		.into_iter()
@@ -131,7 +143,7 @@ pub fn build_sprite_sheet(
 			)
 			.map_err(core_error)
 		})
-		.collect::<Result<Vec<_>, _>>()?;
+		.collect::<Result<Vec<_>, JsValue>>()?;
 	let sheet = spritore_core::build_sprite_sheet(
 		&rendered,
 		pixel_ratio,
@@ -139,9 +151,9 @@ pub fn build_sprite_sheet(
 	)
 	.map_err(core_error)?;
 
-	let index_json = spritore_core::index_to_json(&sheet.index);
+	let index_json = spritore_core::try_index_to_json(&sheet.index).map_err(core_error)?;
 	let index = JSON::parse(&index_json)
-		.map_err(|_| JsError::new("failed to parse the generated sprite index"))?;
+		.map_err(|_| error_with_code("failed to parse the generated sprite index", "internal"))?;
 	let result = Object::new();
 	set_property(
 		&result,
@@ -156,16 +168,20 @@ pub fn build_sprite_sheet(
 fn deserialize_options<T: Default + serde::de::DeserializeOwned>(
 	options: Option<JsValue>,
 	kind: &str,
-) -> Result<T, JsError> {
+) -> Result<T, JsValue> {
 	match options {
 		None => Ok(T::default()),
 		Some(value) if value.is_null() || value.is_undefined() => Ok(T::default()),
-		Some(value) => serde_wasm_bindgen::from_value(value)
-			.map_err(|error| JsError::new(&format!("invalid {kind} options: {error}"))),
+		Some(value) => serde_wasm_bindgen::from_value(value).map_err(|error| {
+			error_with_code(
+				format!("invalid {kind} options: {error}"),
+				"invalid-options",
+			)
+		}),
 	}
 }
 
-fn rendered_icon_to_js(icon: &RenderedIcon) -> Result<JsValue, JsError> {
+fn rendered_icon_to_js(icon: &RenderedIcon) -> Result<JsValue, JsValue> {
 	let result = Object::new();
 	set_property(&result, "id", &JsValue::from_str(&icon.id))?;
 	set_property(&result, "width", &JsValue::from_f64(f64::from(icon.width)))?;
@@ -173,6 +189,11 @@ fn rendered_icon_to_js(icon: &RenderedIcon) -> Result<JsValue, JsError> {
 		&result,
 		"height",
 		&JsValue::from_f64(f64::from(icon.height)),
+	)?;
+	set_property(
+		&result,
+		"pixelRatio",
+		&JsValue::from_f64(f64::from(icon.pixel_ratio)),
 	)?;
 	set_property(
 		&result,
@@ -201,7 +222,7 @@ fn ranges_to_js(ranges: &[[f64; 2]]) -> JsValue {
 }
 
 /// 画像ピクセルのメタデータを、設定のあるものだけ MapLibre の名前で載せる
-fn set_metadata(object: &Object, metadata: &ImageMetadata) -> Result<(), JsError> {
+fn set_metadata(object: &Object, metadata: &ImageMetadata) -> Result<(), JsValue> {
 	if !metadata.stretch_x.is_empty() {
 		set_property(object, "stretchX", &ranges_to_js(&metadata.stretch_x))?;
 	}
@@ -220,12 +241,34 @@ fn set_metadata(object: &Object, metadata: &ImageMetadata) -> Result<(), JsError
 	Ok(())
 }
 
-fn set_property(object: &Object, name: &str, value: &JsValue) -> Result<(), JsError> {
+fn set_property(object: &Object, name: &str, value: &JsValue) -> Result<(), JsValue> {
 	Reflect::set(object.as_ref(), &JsValue::from_str(name), value)
 		.map(|_| ())
-		.map_err(|_| JsError::new(&format!("failed to set `{name}` on a result object")))
+		.map_err(|_| {
+			error_with_code(
+				format!("failed to set `{name}` on a result object"),
+				"internal",
+			)
+		})
 }
 
-fn core_error(error: spritore_core::Error) -> JsError {
-	JsError::new(&error.to_string())
+fn error_with_code(message: impl Into<String>, code: &str) -> JsValue {
+	let error: JsValue = JsErrorObject::new(&message.into()).into();
+	let _ = Reflect::set(&error, &JsValue::from_str("code"), &JsValue::from_str(code));
+	error
+}
+
+fn core_error(error: spritore_core::Error) -> JsValue {
+	let code = match &error {
+		spritore_core::Error::InvalidSvg { .. } => "invalid-svg",
+		spritore_core::Error::DuplicateId(_) => "duplicate-id",
+		spritore_core::Error::Empty => "empty",
+		spritore_core::Error::ZeroSize { .. } => "zero-size",
+		spritore_core::Error::InvalidMetadata { .. } => "invalid-metadata",
+		spritore_core::Error::TooLarge => "too-large",
+		spritore_core::Error::InvalidPixels { .. } => "invalid-pixels",
+		spritore_core::Error::PixelRatioMismatch { .. } => "pixel-ratio-mismatch",
+		spritore_core::Error::InvalidPixelRatio(_) => "invalid-pixel-ratio",
+	};
+	error_with_code(error.to_string(), code)
 }
