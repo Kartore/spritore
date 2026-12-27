@@ -14,10 +14,10 @@ keywords = ["maplibre", "sprite", "svg", "png", "graphics"]
 categories = ["graphics", "multimedia::images"]
 
 [dependencies]
-miniz_oxide = "0.8"
-resvg = { version = "0.45", default-features = false }
-thiserror = "2"
-zopfli = "0.8"
+miniz_oxide = "=0.8.9"
+resvg = { version = "=0.45.1", default-features = false }
+thiserror = "=2.0.18"
+zopfli = "=0.8.3"
 
 [dev-dependencies]
-png = "0.17"
+png = "=0.17.16"

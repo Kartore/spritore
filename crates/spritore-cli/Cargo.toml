@@ -31,5 +31,5 @@ path = "tests/cli.rs"
 required-features = ["cli"]
 
 [dependencies]
-clap = { version = "4.6.0", features = ["derive"], optional = true }
+clap = { version = "=4.6.2", features = ["derive"], optional = true }
 spritore-core = { path = "../spritore-core", version = "=0.4.0" }
