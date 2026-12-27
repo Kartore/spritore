@@ -1,6 +1,7 @@
 import initWasm, {
 	buildSpriteSheet as buildSpriteSheetWasm,
 	renderIcon as renderIconWasm,
+	validateIcon as validateIconWasm,
 	type InitInput,
 } from "../pkg/spritore_wasm.js";
 import type {
@@ -16,6 +17,7 @@ interface WasmRenderedIcon extends ImageMetadata {
 	id: string;
 	width: number;
 	height: number;
+	pixelRatio: number;
 	pixels: Uint8Array;
 	sdf: boolean;
 }
@@ -39,6 +41,36 @@ function definedEntries<T extends object>(value: T): Partial<T> {
 	) as Partial<T>;
 }
 
+function validatePixelRatio(pixelRatio: number): void {
+	if (
+		!Number.isInteger(pixelRatio) ||
+		pixelRatio < 1 ||
+		pixelRatio > 255
+	) {
+		throw new RangeError(
+			`pixelRatio must be an integer from 1 to 255 (got ${String(pixelRatio)})`,
+		);
+	}
+}
+
+function freezeMetadata(metadata: ImageMetadata): void {
+	if (metadata.stretchX !== undefined) {
+		for (const range of metadata.stretchX) {
+			Object.freeze(range);
+		}
+		Object.freeze(metadata.stretchX);
+	}
+	if (metadata.stretchY !== undefined) {
+		for (const range of metadata.stretchY) {
+			Object.freeze(range);
+		}
+		Object.freeze(metadata.stretchY);
+	}
+	if (metadata.content !== undefined) {
+		Object.freeze(metadata.content);
+	}
+}
+
 interface WasmSpriteSheet {
 	png: Uint8Array;
 	index: Record<string, SpriteIndexEntry>;
@@ -54,6 +86,7 @@ export async function renderIconWithWasm(
 	options: RenderOptionsInput,
 	wasmInput: () => WasmInput,
 ): Promise<RenderedIcon> {
+	validatePixelRatio(pixelRatio);
 	await initializeWasm(wasmInput);
 	const wasmOptions = definedEntries({
 		sdf: options.sdf,
@@ -75,14 +108,17 @@ export async function renderIconWithWasm(
 			rendered[key],
 		]),
 	) as ImageMetadata;
-	return Object.freeze({
+	const icon: RenderedIcon = {
 		id: rendered.id,
 		width: rendered.width,
 		height: rendered.height,
+		pixelRatio: rendered.pixelRatio,
 		pixels: rendered.pixels,
 		sdf: rendered.sdf,
 		...metadata,
-	});
+	};
+	freezeMetadata(icon);
+	return Object.freeze(icon);
 }
 
 export async function buildSpriteSheetWithWasm(
@@ -91,6 +127,7 @@ export async function buildSpriteSheetWithWasm(
 	fast: boolean | undefined,
 	wasmInput: () => WasmInput,
 ): Promise<SpriteSheet> {
+	validatePixelRatio(pixelRatio);
 	await initializeWasm(wasmInput);
 	const wasmOptions = fast === undefined ? undefined : { fast };
 	const sheet = buildSpriteSheetWasm(
@@ -103,6 +140,15 @@ export async function buildSpriteSheetWithWasm(
 		index: freezeSpriteIndex(sheet.index),
 		indexJson: sheet.indexJson,
 	});
+}
+
+export async function validateIconWithWasm(
+	id: string,
+	svg: string,
+	wasmInput: () => WasmInput,
+): Promise<void> {
+	await initializeWasm(wasmInput);
+	validateIconWasm(id, svg);
 }
 
 function initializeWasm(wasmInput: () => WasmInput): Promise<void> {
@@ -129,6 +175,7 @@ function freezeSpriteIndex(
 	index: Record<string, SpriteIndexEntry>,
 ): Readonly<Record<string, SpriteIndexEntry>> {
 	for (const entry of Object.values(index)) {
+		freezeMetadata(entry);
 		Object.freeze(entry);
 	}
 	return Object.freeze(index);

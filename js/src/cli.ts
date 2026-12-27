@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 
-import { readFile, readdir, stat, writeFile, mkdir } from "node:fs/promises";
+import {
+	mkdir,
+	readFile,
+	readdir,
+	rename,
+	rm,
+	stat,
+	writeFile,
+} from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import {
 	parseArgs,
@@ -9,7 +17,7 @@ import {
 
 import {
 	buildSpriteSheet,
-	renderIcon,
+	validateIcon,
 	type IconSource,
 } from "./node.js";
 
@@ -65,10 +73,8 @@ async function main(): Promise<void> {
 	);
 
 	const sources = await readSources(inputDirectory);
-	const validSources = await validateSources(
-		sources,
-		values["skip-invalid"] === true,
-	);
+	const validSources =
+		values["skip-invalid"] === true ? await validateSources(sources) : sources;
 	const sdf = values.sdf === true;
 	const icons = validSources.map(({ id, svg }) => ({ id, svg, sdf }));
 	const outputs: Output[] = [];
@@ -77,7 +83,9 @@ async function main(): Promise<void> {
 			icons,
 			ratio,
 			values.fast === true ? { fast: true } : undefined,
-		);
+		).catch((error: unknown) => {
+			throw withSourceFile(error, sources);
+		});
 		outputs.push({
 			ratio,
 			png: sheet.png,
@@ -86,17 +94,7 @@ async function main(): Promise<void> {
 	}
 
 	await mkdir(outputDirectory, { recursive: true });
-	for (const output of outputs) {
-		const suffix = output.ratio === 1 ? "" : `@${output.ratio}x`;
-		await writeFile(
-			join(outputDirectory, `${name}${suffix}.png`),
-			output.png,
-		);
-		await writeFile(
-			join(outputDirectory, `${name}${suffix}.json`),
-			output.indexJson,
-		);
-	}
+	await writeOutputs(outputDirectory, name, outputs);
 }
 
 function parseArguments() {
@@ -178,7 +176,7 @@ async function readSources(directory: string): Promise<Source[]> {
 	}
 
 	const ids = new Map<string, string>();
-	const sources: Source[] = [];
+	const names: { fileName: string; id: string }[] = [];
 	for (const entry of entries) {
 		const stem = basename(entry.name, ".svg");
 		const id = sanitizeId(stem);
@@ -190,31 +188,30 @@ async function readSources(directory: string): Promise<Source[]> {
 			);
 		}
 		ids.set(id, entry.name);
-		sources.push({
-			fileName: entry.name,
-			id,
-			svg: await readFile(join(directory, entry.name), "utf8"),
-		});
+		names.push({ fileName: entry.name, id });
 	}
-	return sources;
+	return Promise.all(
+		names.map(async ({ fileName, id }) => ({
+			fileName,
+			id,
+			svg: await readFile(join(directory, fileName), "utf8"),
+		})),
+	);
 }
 
 function sanitizeId(value: string): string {
 	return value.replace(/[^a-zA-Z0-9_-]/gu, "-");
 }
 
-async function validateSources(
-	sources: readonly Source[],
-	skipInvalid: boolean,
-): Promise<Source[]> {
+async function validateSources(sources: readonly Source[]): Promise<Source[]> {
 	const valid: Source[] = [];
 	for (const source of sources) {
 		try {
-			await renderIcon(source.id, source.svg, 1);
+			await validateIcon(source.id, source.svg);
 			valid.push(source);
 		} catch (error) {
 			const message = errorMessage(error);
-			if (skipInvalid && message.startsWith("invalid SVG for icon")) {
+			if (errorCode(error) === "invalid-svg") {
 				console.error(`skipping \`${source.fileName}\`: ${message}`);
 				continue;
 			}
@@ -225,6 +222,60 @@ async function validateSources(
 		throw new Error("no valid SVG files found");
 	}
 	return valid;
+}
+
+function errorCode(error: unknown): string | undefined {
+	if (typeof error === "object" && error !== null && "code" in error) {
+		const code = (error as { code?: unknown }).code;
+		return typeof code === "string" ? code : undefined;
+	}
+	return undefined;
+}
+
+function withSourceFile(error: unknown, sources: readonly Source[]): Error {
+	const message = errorMessage(error);
+	const source = sources.find((candidate) =>
+		message.includes(`\`${candidate.id}\``),
+	);
+	if (source === undefined) {
+		return error instanceof Error ? error : new Error(message);
+	}
+	return new Error(`failed to render \`${source.fileName}\`: ${message}`);
+}
+
+async function writeOutputs(
+	outputDirectory: string,
+	name: string,
+	outputs: readonly Output[],
+): Promise<void> {
+	const staged: { temp: string; final: string }[] = [];
+	try {
+		for (const output of outputs) {
+			const suffix = output.ratio === 1 ? "" : `@${output.ratio}x`;
+			const pngFinal = join(outputDirectory, `${name}${suffix}.png`);
+			const jsonFinal = join(outputDirectory, `${name}${suffix}.json`);
+			const pngTemp = join(
+				outputDirectory,
+				`.${name}${suffix}.png.${process.pid}.tmp`,
+			);
+			const jsonTemp = join(
+				outputDirectory,
+				`.${name}${suffix}.json.${process.pid}.tmp`,
+			);
+			staged.push({ temp: pngTemp, final: pngFinal });
+			staged.push({ temp: jsonTemp, final: jsonFinal });
+			await writeFile(pngTemp, output.png);
+			await writeFile(jsonTemp, output.indexJson);
+		}
+		for (const { temp, final } of staged) {
+			await rename(temp, final);
+		}
+	} catch (error) {
+		await Promise.all(
+			staged.map(({ temp }) => rm(temp, { force: true }).catch(() => {})),
+		);
+		throw error;
+	}
 }
 
 function errorMessage(error: unknown): string {

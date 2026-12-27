@@ -2,6 +2,7 @@ import * as spritore from "@kartore/spritore";
 import {
 	buildSpriteSheet,
 	renderIcon,
+	validateIcon,
 	type BuildOptions,
 	type RenderedIcon,
 	type SpriteSheet,
@@ -12,6 +13,9 @@ declare const options: BuildOptions;
 
 async function browserExample(): Promise<void> {
 	const icon: RenderedIcon = await renderIcon("marker", svg, 2);
+	const iconRatio: number = icon.pixelRatio;
+	void iconRatio;
+	await validateIcon("marker", svg);
 	const sheet: SpriteSheet = await buildSpriteSheet(
 		[{ id: icon.id, svg }],
 		2,

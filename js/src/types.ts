@@ -46,6 +46,8 @@ export interface RenderedIcon extends ImageMetadata {
 	readonly width: number;
 	/** The rendered height in pixels. */
 	readonly height: number;
+	/** The pixel ratio used to rasterize this icon. */
+	readonly pixelRatio: number;
 	/**
 	 * Straight-alpha RGBA data for MapLibre's `map.addImage` data field. For
 	 * SDF icons, RGB is zero and alpha holds the distance field.
@@ -117,4 +119,21 @@ export interface BuildOptions {
 	 * initializes the module; later calls reuse that initialization.
 	 */
 	readonly wasm?: WasmInput;
+}
+
+/** Options for validating one SVG without rasterizing it. */
+export interface ValidateIconOptions {
+	/**
+	 * Overrides the bundled WebAssembly input. Only the first API call
+	 * initializes the module; later calls reuse that initialization.
+	 */
+	readonly wasm?: WasmInput;
+}
+
+/**
+ * An error thrown by the WebAssembly API. `code` identifies the failure kind,
+ * such as `"invalid-svg"` or `"invalid-metadata"`.
+ */
+export interface SpritoreError extends Error {
+	readonly code?: string;
 }

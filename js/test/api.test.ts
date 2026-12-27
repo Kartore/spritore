@@ -10,6 +10,7 @@ import * as nodeApi from "@kartore/spritore/node";
 import {
 	buildSpriteSheet,
 	renderIcon,
+	validateIcon,
 	type IconSource,
 } from "@kartore/spritore/node";
 
@@ -192,6 +193,7 @@ test("JavaScript API", async (context) => {
 		assert.equal(rendered.id, "dot");
 		assert.equal(rendered.width, 15);
 		assert.equal(rendered.height, 15);
+		assert.equal(rendered.pixelRatio, 1);
 		assert.equal(rendered.pixels.length, 15 * 15 * 4);
 		assert.ok(rendered.pixels instanceof Uint8Array);
 
@@ -202,6 +204,40 @@ test("JavaScript API", async (context) => {
 		assert.ok(Object.isFrozen(sheet.index));
 		assert.ok(Object.values(sheet.index).every(Object.isFrozen));
 		assert.equal("buildSpriteSheet" in sheet, false);
+	});
+
+	await context.test("metadata arrays are frozen with their results", async () => {
+		const dot = fixture("dot");
+		const rendered = await renderIcon(dot.id, dot.svg, 1, {
+			stretchX: [[2, 8]],
+			content: [1, 1, 9, 9],
+		});
+		assert.ok(Object.isFrozen(rendered.stretchX));
+		assert.ok(Object.isFrozen(rendered.stretchX?.[0]));
+		assert.ok(Object.isFrozen(rendered.content));
+
+		const sheet = await buildSpriteSheet(
+			[{ ...dot, stretchX: [[2, 8]], content: [1, 1, 9, 9] }],
+			1,
+			{ fast: true },
+		);
+		const entry = sheet.index.dot;
+		assert.ok(Object.isFrozen(entry?.stretchX));
+		assert.ok(Object.isFrozen(entry?.stretchX?.[0]));
+		assert.ok(Object.isFrozen(entry?.content));
+	});
+
+	await context.test("errors expose stable codes and validateIcon parses without rendering", async () => {
+		await assert.rejects(renderIcon("broken", "not svg", 1), (error) => {
+			assert.equal((error as { code?: string }).code, "invalid-svg");
+			return true;
+		});
+		await assert.rejects(validateIcon("broken", "not svg"), (error) => {
+			assert.equal((error as { code?: string }).code, "invalid-svg");
+			return true;
+		});
+		const dot = fixture("dot");
+		await validateIcon(dot.id, dot.svg);
 	});
 
 	await context.test("index keys remain own properties on a plain object", async () => {
@@ -225,10 +261,16 @@ test("JavaScript API", async (context) => {
 
 	await context.test("zero ratio, duplicate, and empty inputs are errors", async () => {
 		const dot = fixture("dot");
-		await assert.rejects(
-			renderIcon("zero-ratio", dot.svg, 0),
-			/icon `zero-ratio` has zero size/,
-		);
+		for (const pixelRatio of [0, 1.5, 256, 257, -1]) {
+			await assert.rejects(
+				renderIcon("bad-ratio", dot.svg, pixelRatio),
+				/pixelRatio must be an integer from 1 to 255/,
+			);
+			await assert.rejects(
+				buildSpriteSheet([dot], pixelRatio),
+				/pixelRatio must be an integer from 1 to 255/,
+			);
+		}
 		await assert.rejects(
 			buildSpriteSheet(
 				[

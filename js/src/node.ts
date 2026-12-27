@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import {
 	buildSpriteSheetWithWasm,
 	renderIconWithWasm,
+	validateIconWithWasm,
 } from "./runtime.js";
 import type {
 	BuildOptions,
@@ -10,6 +11,7 @@ import type {
 	RenderedIcon,
 	RenderIconOptions,
 	SpriteSheet,
+	ValidateIconOptions,
 } from "./types.js";
 
 export type {
@@ -20,7 +22,9 @@ export type {
 	RenderIconOptions,
 	SpriteIndexEntry,
 	SpriteSheet,
+	SpritoreError,
 	TextFit,
+	ValidateIconOptions,
 	WasmInput,
 	WasmSource,
 } from "./types.js";
@@ -76,4 +80,20 @@ export function buildSpriteSheet(
 		fast,
 		() => wasm ?? readFileSync(bundledWasm),
 	);
+}
+
+/**
+ * Parses an SVG icon and checks that it has a non-zero size without
+ * rasterizing it.
+ *
+ * The bundled WebAssembly file is loaded automatically on the first API call.
+ * Errors carry a `code` property such as `"invalid-svg"` or `"zero-size"`.
+ */
+export function validateIcon(
+	id: string,
+	svg: string,
+	options: ValidateIconOptions = {},
+): Promise<void> {
+	const { wasm } = options;
+	return validateIconWithWasm(id, svg, () => wasm ?? readFileSync(bundledWasm));
 }
